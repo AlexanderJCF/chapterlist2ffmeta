@@ -6,6 +6,7 @@ Standard library only. Run it as a script or install it with pip.
 """
 
 import argparse
+import itertools
 import json
 import locale
 import math
@@ -42,21 +43,16 @@ def _digits(text):
 
 def clock_ms(text):
     """'1:02:03', '62:03', '1:02:03.250' or '1:02:03,25' in milliseconds; None for anything else."""
-    whole, point, fraction = text.replace(",", ".").partition(".")
-    fields = whole.split(":")
-    if len(fields) not in (2, 3) or not all(map(_digits, fields)):
+    *larger, last = text.split(":")
+    if len(larger) not in (1, 2) or not all(map(_digits, larger)) or len(larger[0]) > 3:
         return None
-    if point and not (_digits(fraction) and len(fraction) <= 3):
+    # the seconds field: two digits, then optionally a decimal mark and one to three digits
+    if not (_digits(last[:2]) and (len(last) == 2 or (last[2:3] in (".", ",") and _digits(last[3:]) and len(last) <= 6))):
         return None
-    if len(fields[0]) > 3 or len(fields[-1]) != 2 or int(fields[-1]) > 59:
+    hours, minutes = (int(larger[0]), larger[1]) if len(larger) == 2 else (0, larger[0])
+    if int(last[:2]) > 59 or (len(larger) == 2 and (len(minutes) > 2 or int(minutes) > 59)):
         return None
-    if len(fields) == 3 and (len(fields[1]) > 2 or int(fields[1]) > 59):
-        return None
-    seconds = 0
-    for field in fields:
-        seconds = seconds * 60 + int(field)
-    extra = int(Decimal("0." + fraction) * 1000) if point else 0
-    return seconds * 1000 + extra
+    return (hours * 3600 + int(minutes) * 60) * 1000 + int(Decimal(last.replace(",", ".")) * 1000)
 
 
 def units_ms(text):
@@ -195,13 +191,13 @@ def parse_list(text):
     Untitled chapters are numbered."""
     if text.startswith("\ufeff"):
         text = text[1:]
-    readings, skipped = [], []
+    readings, timeless = [], []
     for number, line in enumerate(text.split("\n"), 1):
         line = line.strip()
         if line:
             r = _readings(line)
             if r is None:
-                skipped.append(number)
+                timeless.append(number)
             else:
                 readings.append(r)
     starting = sum(1 for r in readings if "lead" in r)
@@ -211,7 +207,7 @@ def parse_list(text):
     for r in readings:
         title, ms = r.get("row") or r.get(prefer[0]) or r.get(prefer[1]) or r["last"]
         rows.append((title or "Chapter {}".format(len(rows) + 1), ms))
-    return rows, skipped
+    return rows, timeless
 
 
 def detect_kind(values):
@@ -236,20 +232,18 @@ def kind_warnings(values, kind, guessed=True):
 def build_chapters(rows, kind, total_ms=None, tolerance_ms=round(DEFAULT_TOLERANCE * 1000)):
     """(title, start, end) chapters from parsed rows, and a list of warnings."""
     warnings, chapters = [], []
-    if kind == "lengths":
-        at = 0
-        for title, ms in rows:
-            chapters.append([title, at, at + ms])
-            at += ms
+    if kind != "starts":
+        ends = list(itertools.accumulate(ms for _, ms in rows))      # lengths: each ends at the running total
+        chapters = [[title, end - ms, end] for (title, ms), end in zip(rows, ends)]
+        at = ends[-1] if ends else 0
         if total_ms is not None and chapters:
             if abs(at - total_ms) > tolerance_ms:
                 warnings.append("the lengths add up to {}, the audio is {}: the last chapter now ends at the end of the "
                                 "audio. Check the list is for the same edition.".format(format_ms(at), format_ms(total_ms)))
             chapters[-1][2] = total_ms
     else:
-        for i, (title, ms) in enumerate(rows):
-            end = rows[i + 1][1] if i + 1 < len(rows) else None
-            chapters.append([title, ms, end])
+        following = [ms for _, ms in rows[1:]] + [None]       # each chapter ends where the next starts
+        chapters = [[title, start, end] for (title, start), end in zip(rows, following)]
         if chapters:
             if total_ms is not None:
                 chapters[-1][2] = total_ms
@@ -350,9 +344,9 @@ def read_m4b(path: str):
     time base taken from the file's streams (1/44100 for 44.1 kHz audio)."""
     data = json.loads(_run_ffprobe(["-print_format", "json", "-show_chapters", path]) or "{}")
     chapters = []
-    for i, c in enumerate(data.get("chapters", [])):
+    for number, c in enumerate(data.get("chapters", []), 1):
         tb = Fraction(c["time_base"])
-        title = (c.get("tags") or {}).get("title") or "Chapter {}".format(i + 1)
+        title = (c.get("tags") or {}).get("title") or f"Chapter {number}"
         chapters.append((title, round(c["start"] * tb * 1000), round(c["end"] * tb * 1000)))
     return chapters
 
@@ -488,13 +482,13 @@ def main(argv=None) -> int:
         if not rows:
             raise ChapterError("no chapter times found in the input")
 
-        values = [ms for _, ms in rows]
+        times = [row[1] for row in rows]
         guessed = not (args.starts or args.lengths)
-        kind = "starts" if args.starts else "lengths" if args.lengths else detect_kind(values)
+        kind = "starts" if args.starts else "lengths" if args.lengths else detect_kind(times)
         if guessed:
             _say("note", "read the times as start times; use --lengths if they are lengths" if kind == "starts"
                  else "read the times as chapter lengths; use --starts if they are start times")
-        for w in kind_warnings(values, kind, guessed):
+        for w in kind_warnings(times, kind, guessed):
             _say("warning", w)
         chapters, warnings = build_chapters(rows, kind, total_ms, round(args.tolerance * 1000))
         for w in warnings:
