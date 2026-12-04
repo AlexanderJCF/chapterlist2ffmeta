@@ -6,8 +6,9 @@ Chapter lists found on audiobook databases and publisher pages give each chapter
 
 ## What it does
 
-- Reads a list from a text file or standard input. Each line holds a title and a time, in either order. Times can be `1:02:03`, `62:03`, `1:02:03.250` (or `,250`) and `1h 2m 3s`. A leading row number (`1.`, `1)`, `1 -`, a number column in a copied table) is dropped. Lines with no time, such as a table's header row, are skipped and reported.
-- Works out whether the times are start times or lengths: start times begin at 0 and rise, lengths don't. `--starts` or `--lengths` overrides the guess, and the tool always says which reading it used.
+- Reads a list from a text file or standard input. Each line holds a title and a time, in either order. Times can be `1:02:03`, `62:03`, `1:02:03.250` (or `,250`) and `1h 2m 3s`. A leading row number is dropped: `1.`, `1)`, `1 -`, a bare number straight before a time (`1 0:05:00 Title`), or a number column in a copied table. A bare number before a word stays in the title, so `24 7 Living 5:00` keeps "24 7 Living". Lines with no time, such as a table's header row, are skipped and reported.
+- In a copied table, the last cell that is a time is the chapter's time, and other cells that are times (a start column beside a length column) are left out of the title. A title that is nothing but a time is lost in that case, and the chapter is numbered instead.
+- Works out whether the times are start times or lengths. A list whose first time is 0 is start times, since no chapter lasts no time at all; anything else is lengths. It warns when lengths rise steadily like start times, and when start times begin after 0, leaving the opening without a chapter. `--starts` or `--lengths` overrides the guess, and the tool always says which reading it used.
 - Ends the last chapter at the audio's length, from `--total 5:42:10` or from the file itself with `--audio book.m4b` (needs ffprobe). It warns when the lengths add up to more than 10 seconds away from the audio's length (`--tolerance` changes that), which usually means the list is for a different edition.
 - Writes `;FFMETADATA1` with one block per chapter, `TIMEBASE=1/1000`, `START` and `END` in milliseconds, and titles with `=`, `;`, `#`, `\` and line breaks escaped. The file is UTF-8 without a byte order mark.
 - Refuses to write a list with chapters out of order, two chapters starting at the same time, overlapping chapters, or chapters of zero length, and says which ones. Warnings go to standard error; errors exit with status 1 and no chapter file is written.
@@ -40,8 +41,8 @@ The examples use a three-minute book, `book.m4b`, and the installed command; wit
 ```
 #	Chapter	Length
 1	Opening Credits	0:00:30
-2	Chapter 1: The Letter	0:01:10
-3	Chapter 2: Rain; then Sun	0:01:20
+2	Chapter 1: The Letter	0:01:20
+3	Chapter 2: Rain; then Sun	0:01:10
 ```
 
 ```
@@ -68,12 +69,12 @@ title=Opening Credits
 [CHAPTER]
 TIMEBASE=1/1000
 START=30000
-END=100000
+END=110000
 title=Chapter 1: The Letter
 
 [CHAPTER]
 TIMEBASE=1/1000
-START=100000
+START=110000
 END=180000
 title=Chapter 2: Rain\; then Sun
 ```
@@ -85,7 +86,7 @@ title=Chapter 2: Rain\; then Sun
 ```
 0:00 Opening Credits
 0:30 Chapter 1: The Letter
-1:40 Chapter 2: Rain; then Sun
+1:50 Chapter 2: Rain; then Sun
 ```
 
 ```
@@ -105,7 +106,7 @@ chapterlist2ffmeta --from-m4b book-chaptered.m4b
 ```
 0:00:00  Opening Credits
 0:00:30  Chapter 1: The Letter
-0:01:40  Chapter 2: Rain; then Sun
+0:01:50  Chapter 2: Rain; then Sun
 ```
 
 ```
@@ -114,8 +115,8 @@ chapterlist2ffmeta --from-m4b book-chaptered.m4b --lengths
 
 ```
 0:00:30  Opening Credits
-0:01:10  Chapter 1: The Letter
-0:01:20  Chapter 2: Rain; then Sun
+0:01:20  Chapter 1: The Letter
+0:01:10  Chapter 2: Rain; then Sun
 ```
 
 Add `-o list.txt` to save the list, edit it, then turn it back into a chapter file with the first or second example.
@@ -141,7 +142,7 @@ Three things that trip people up when they write chapter files by hand.
 
 ### Time bases
 
-Each `[CHAPTER]` block has a `TIMEBASE` line that says what unit `START` and `END` count in. This tool always writes `TIMEBASE=1/1000`, so the numbers are milliseconds. FFmpeg 9 writes the audio's time base instead when it exports a book's chapters with `-f ffmetadata`, so a file exported from a book can count in other units; both forms are valid input to FFmpeg. Don't leave the line out: according to FFmpeg's documentation, a block without one is read in nanoseconds.
+Each `[CHAPTER]` block has a `TIMEBASE` line that says what unit `START` and `END` count in. This tool always writes `TIMEBASE=1/1000`, so the numbers are milliseconds. Chapters written into an M4B by FFmpeg 9 are stored in a time base taken from the file's streams (1/44100 for 44.1 kHz audio, 1/4410000 with a cover in our tests), and exporting with `-f ffmetadata` copies that time base; FFmpeg 8.1 stored 1/1000. FFmpeg 9 also snaps chapter times to audio samples, so 1.234 s is stored as 54419/44100. Both forms of the file are valid input to FFmpeg. Don't leave the line out: according to FFmpeg's documentation, a block without one is read in nanoseconds.
 
 `--from-m4b` converts each chapter from the time base ffprobe reports for it, so its output is in real time whichever time base the file uses.
 
@@ -164,12 +165,12 @@ The tests that build a short silent M4B and read its chapters back need FFmpeg a
 
 ## Related
 
-Free guides on the same job:
+Made by the developer of Voxbound, a paid Windows app that does this job with a GUI.
+
+Free guides on the Voxbound site:
 
 - [How to add or edit chapters in an M4B file without re-encoding](https://voxbound.app/guides/edit-m4b-chapters)
 - [How to combine MP3 files into one M4B with chapters on Windows](https://voxbound.app/guides/merge-mp3-to-m4b)
-
-Made by the developer of Voxbound, a paid Windows app that does this job with a GUI.
 
 ## Licence
 

@@ -5,15 +5,15 @@ chapters back into a plain list.
 Standard library only. Run it as a script or install it with pip.
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import locale
+import math
 import re
 import shutil
 import subprocess
 import sys
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 
 __version__ = "0.1.0"
@@ -22,141 +22,220 @@ PLACEHOLDER_MS = 60_000      # end of the last chapter when start times come wit
 DEFAULT_TOLERANCE = 10.0     # seconds the list's total may differ from the audio before a warning
 NERO_LIMIT = 255             # players that read only the Nero chapter list show this many
 
-# h:mm:ss, mm:ss, either with .mmm or ,mmm. Not part of a longer run of digits and colons.
-_CLOCK = re.compile(r"(?<![\d:.,])(?:(\d{1,3}):)?(\d{1,3}):(\d{2})(?:[.,](\d{1,3}))?(?![\d:]|[.,]\d)")
-# 1h 2m 3s, 2m3s, 45s, 1 hr 5 min, 3.5s
-_UNITS = re.compile(
-    r"(?<![\w.])(?=\d)"
-    r"(?:(\d+)\s?h(?:ours?|rs?)?(?![a-z]))?\s*"
-    r"(?:(\d+)\s?m(?:in(?:ute)?s?)?(?![a-z]))?\s*"
-    r"(?:(\d+(?:\.\d+)?)\s?s(?:ec(?:ond)?s?)?(?![a-z]))?"
-    r"(?<!\s)(?!\w)",
-    re.I,
-)
-# A row number in front of a line: "1. ", "1) ", "1 - ", or "1 " before the time itself.
-_ROW = re.compile(r"^\d{1,3}(?:[.)]\s+|\s+[-–—]\s+|\s+(?=\d))")
-_CELLS = re.compile(r"\t| {2,}")
+UNIT_SECONDS = {
+    "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+}
+WRAPPING = "()[],;."         # characters a time may be wrapped in or followed by: "(12:34)", "5:00."
+DASHES = ("-", "\u2013", "\u2014")
+_CELLS = re.compile(r"\t| {2,}")   # table cells: tabs, or runs of two or more spaces
 
 
 class ChapterError(Exception):
     """A problem that stops the tool: no times found, ffprobe failed, and so on."""
 
 
-def _match_ms(m: re.Match) -> int | None:
-    """Milliseconds for a _CLOCK or _UNITS match, or None when it isn't a real time."""
-    if m.re is _CLOCK:
-        h, mins, secs, frac = m.groups()
-        mins, secs = int(mins), int(secs)
-        if secs > 59 or (h is not None and mins > 59):
-            return None
-        ms = ((int(h or 0) * 60 + mins) * 60 + secs) * 1000
-        return ms + (int((frac + "00")[:3]) if frac else 0)
-    h, mins, secs = m.groups()
-    if h is None and mins is None and secs is None:
+def _digits(text):
+    return text.isascii() and text.isdigit()
+
+
+def clock_ms(text):
+    """'1:02:03', '62:03', '1:02:03.250' or '1:02:03,25' in milliseconds; None for anything else."""
+    whole, point, fraction = text.replace(",", ".").partition(".")
+    fields = whole.split(":")
+    if len(fields) not in (2, 3) or not all(map(_digits, fields)):
         return None
-    return (int(h or 0) * 3600 + int(mins or 0) * 60) * 1000 + round(Fraction(secs or "0") * 1000)
+    if point and not (_digits(fraction) and len(fraction) <= 3):
+        return None
+    if len(fields[0]) > 3 or len(fields[-1]) != 2 or int(fields[-1]) > 59:
+        return None
+    if len(fields) == 3 and (len(fields[1]) > 2 or int(fields[1]) > 59):
+        return None
+    seconds = 0
+    for field in fields:
+        seconds = seconds * 60 + int(field)
+    extra = int(Decimal("0." + fraction) * 1000) if point else 0
+    return seconds * 1000 + extra
 
 
-def _times(text: str) -> list[tuple[re.Match, int]]:
-    """Every time in a piece of text, clock times first; unit times only when there are none."""
-    for pattern in (_CLOCK, _UNITS):
-        found = [(m, ms) for m in pattern.finditer(text) if (ms := _match_ms(m)) is not None]
-        if found:
-            return found
-    return []
+def units_ms(text):
+    """'1h 2m 3s', '2m3s', '45s', '1 hr 5 min' or '3.5s' in milliseconds; None for anything else.
+    Units must come largest first, each at most once."""
+    s = text.lower().replace(" ", "")
+    if not s[:1].isdigit():
+        return None
+    total, previous, i = Decimal(0), None, 0
+    while i < len(s):
+        j = i
+        while j < len(s) and (s[j].isdigit() or s[j] == "."):
+            j += 1
+        k = j
+        while k < len(s) and s[k].isalpha():
+            k += 1
+        size = UNIT_SECONDS.get(s[j:k])
+        if i == j or size is None or (previous is not None and size >= previous):
+            return None
+        try:
+            total += Decimal(s[i:j]) * size
+        except InvalidOperation:
+            return None
+        previous, i = size, k
+    return int(total * 1000)
 
 
-def parse_time(text: str, plain_seconds: bool = True) -> int | None:
+def parse_time(text, plain_seconds=True):
     """A whole string read as one duration, in milliseconds; None if it isn't one.
     Accepts h:mm:ss[.mmm], mm:ss, 1h 2m 3s and, with plain_seconds, a number of seconds."""
     text = text.strip()
-    if plain_seconds and re.fullmatch(r"\d+(?:\.\d+)?", text):
-        return round(Fraction(text) * 1000)
-    for pattern in (_CLOCK, _UNITS):
-        m = pattern.fullmatch(text)
-        if m and (ms := _match_ms(m)) is not None:
-            return ms
-    return None
+    ms = clock_ms(text)
+    if ms is None:
+        ms = units_ms(text)
+    if ms is None and plain_seconds:
+        try:
+            seconds = Decimal(text)
+        except InvalidOperation:
+            return None
+        ms = int(seconds * 1000) if seconds.is_finite() and seconds >= 0 else None
+    return ms
 
 
-def _tidy(title: str) -> str:
-    title = re.sub(r"[(\[]\s*[)\]]", " ", title)       # brackets the time sat in
-    title = re.sub(r"\s+", " ", title)
-    return title.strip(" -–—|·:,;")
+def _find_times(tokens):
+    """(first token, last token, ms) for each time among whitespace-separated tokens.
+    Clock times win; unit times, which can span tokens ("1 hr 5 min"), count only
+    when a line has no clock time."""
+    bare = [t.strip(WRAPPING) for t in tokens]
+    clocks = [(i, i, ms) for i, t in enumerate(bare) if (ms := clock_ms(t)) is not None]
+    if clocks:
+        return clocks
+    found, i = [], 0
+    while i < len(bare):
+        for j in range(min(len(bare), i + 6) - 1, i - 1, -1):     # the longest run first
+            ms = units_ms(" ".join(bare[i:j + 1]))
+            if ms is not None:
+                found.append((i, j, ms))
+                i = j
+                break
+        i += 1
+    return found
 
 
-def _options(line: str):
-    """How a line could be read: a fixed (title, ms) for a table row, or the
-    readings with the time at the start, at the end, and the last time found."""
+def _row_number(tokens):
+    """How many leading tokens are a row number: "1." or "1)", "1 -", or a bare "1"
+    straight before a clock time ("1 0:05:00 Title"). A bare number before a word
+    ("24 7 Living") is part of the title."""
+    if len(tokens) < 2:
+        return 0
+    head = tokens[0].rstrip(".)")
+    if not (_digits(head) and len(head) <= 3):
+        return 0
+    if head != tokens[0]:
+        return 1
+    if tokens[1] in DASHES:
+        return 2
+    return 1 if clock_ms(tokens[1].strip(WRAPPING)) is not None else 0
+
+
+def _tidy(title):
+    title = " ".join(re.sub(r"[(\[]\s*[)\]]", " ", title).split())   # brackets the time sat in
+    title = title.strip(" -\u2013\u2014|\u00b7:,;")
+    if title.endswith(".") and not title.endswith(".."):               # keep an ellipsis
+        title = title[:-1].rstrip()
+    return title
+
+
+def _readings(line):
+    """How a line could be read. A table row has one reading, under "row"; other lines
+    have "last" (the last time on the line) and, when they apply, "lead" (a time
+    that starts the line) and "tail" (one that ends it). None when there's no time."""
     cells = [c.strip() for c in _CELLS.split(line) if c.strip()]
     if len(cells) > 1:
-        timed = [i for i, c in enumerate(cells) if parse_time(c.strip("()[] "), plain_seconds=False) is not None]
-        if timed:
-            ms = parse_time(cells[timed[-1]].strip("()[] "), plain_seconds=False)
-            rest = [c for i, c in enumerate(cells) if i not in timed]
-            title = " ".join(rest)
-            if timed[0] != 0:                            # a number can lead the line only if the time doesn't
-                if len(rest) > 1 and re.fullmatch(r"\d{1,3}[.)]?", rest[0]):
-                    title = " ".join(rest[1:])           # a row-number column
-                elif len(rest) == 1:
-                    title = _ROW.sub("", title, count=1) or title
-            return {"fixed": (_tidy(title), ms)}
-    body = _ROW.sub("", line, count=1)
-    found = _times(body)
-    if not found:
+        times = [(i, parse_time(c.strip(WRAPPING), plain_seconds=False)) for i, c in enumerate(cells)]
+        times = [(i, ms) for i, ms in times if ms is not None]
+        if times:
+            # The last time cell is the chapter's; other time cells (a start column beside a
+            # length column) are left out of the title.
+            ms = times[-1][1]
+            timed = {i for i, _ in times}
+            words = [c for i, c in enumerate(cells) if i not in timed]
+            if words and times[0][0] > 0:          # a row number can only lead the line
+                if len(words) > 1 and _digits(words[0].rstrip(".)")) and len(words[0].rstrip(".)")) <= 3:
+                    words = words[1:]
+                else:
+                    tokens = words[0].split()
+                    drop = _row_number(tokens)
+                    if drop < len(tokens):
+                        words[0] = " ".join(tokens[drop:])
+            return {"row": (_tidy(" ".join(words)), ms)}
+    tokens = line.split()
+    tokens = tokens[_row_number(tokens):]
+    times = _find_times(tokens)
+    if not times:
         return None
 
-    def reading(m, ms):
-        return _tidy(body[:m.start()] + " " + body[m.end():]), ms
+    def reading(first, last, ms):
+        return _tidy(" ".join(tokens[:first] + tokens[last + 1:])), ms
 
-    out = {"last": reading(*found[-1])}
-    if found[0][0].start() == 0:
-        out["lead"] = reading(*found[0])
-    if not body[found[-1][0].end():].strip(" )]."):
-        out["tail"] = reading(*found[-1])
+    out = {"last": reading(*times[-1])}
+    if times[0][0] == 0:
+        out["lead"] = reading(*times[0])
+    if times[-1][1] == len(tokens) - 1:
+        out["tail"] = reading(*times[-1])
     return out
 
 
-def parse_list(text: str) -> tuple[list[tuple[str, int]], list[int]]:
-    """Read a pasted list: one chapter per line, a title and a time. Returns the
+def parse_list(text):
+    """Read a pasted list, one chapter per line with a title and a time. Returns the
     (title, ms) rows and the numbers of the non-empty lines that had no time.
 
     A table row (cells split by tabs or two or more spaces) takes its last cell that
-    is a time. Otherwise a line with a time at both ends is read the way most lines
-    in the list are read: "00:05:00 Meeting at 10:30" takes the first time in a list of
-    start-first lines, "3:10 to Yuma 41:07" the last in a list of time-last lines."""
-    lines = text.lstrip("﻿").splitlines()
-    options, skipped = [], []
-    for n, line in enumerate(lines, 1):
+    is a time. On other lines, when there is a time at both ends, the list decides:
+    if more lines start with a time than end with one, the first time is the chapter's
+    ("00:05:00 Lunch at 12:30"), otherwise the last ("4:50 from Harbour Lane 12:00").
+    Untitled chapters are numbered."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    readings, skipped = [], []
+    for number, line in enumerate(text.split("\n"), 1):
         line = line.strip()
-        if not line:
-            continue
-        o = _options(line)
-        if o is None:
-            skipped.append(n)
-        else:
-            options.append(o)
-    lead = sum("lead" in o for o in options)
-    tail = sum("tail" in o for o in options)
-    order = ("lead", "tail") if lead >= tail else ("tail", "lead")
+        if line:
+            r = _readings(line)
+            if r is None:
+                skipped.append(number)
+            else:
+                readings.append(r)
+    starting = sum(1 for r in readings if "lead" in r)
+    ending = sum(1 for r in readings if "tail" in r)
+    prefer = ("lead", "tail") if starting >= ending else ("tail", "lead")
     rows = []
-    for o in options:
-        title, ms = o.get("fixed") or o.get(order[0]) or o.get(order[1]) or o["last"]
-        rows.append((title, ms))
+    for r in readings:
+        title, ms = r.get("row") or r.get(prefer[0]) or r.get(prefer[1]) or r["last"]
+        rows.append((title or "Chapter {}".format(len(rows) + 1), ms))
     return rows, skipped
 
 
-def detect_kind(values: list[int]) -> str:
-    """'starts' when the times begin at 0 and rise, else 'lengths'."""
-    if values and values[0] == 0 and all(b > a for a, b in zip(values, values[1:])):
-        return "starts"
-    return "lengths"
+def detect_kind(values):
+    """Start times or lengths. A list whose first time is 0 is start times, since no
+    chapter lasts no time at all; anything else is lengths."""
+    return "starts" if values[:1] == [0] else "lengths"
+
+
+def kind_warnings(values, kind, guessed=True):
+    """Warnings about how the times were read; guessed is False when --starts or
+    --lengths said which they are."""
+    warnings = []
+    rising = len(values) >= 3 and all(values[k] < values[k + 1] for k in range(len(values) - 1))
+    if kind == "lengths" and rising and guessed:
+        warnings.append("the times rise like start times; use --starts if they are")
+    if kind == "starts" and values and values[0] > 0:
+        warnings.append("the first chapter starts at {}, so the audio before it has no chapter".format(
+            format_ms(values[0])))
+    return warnings
 
 
 def build_chapters(rows, kind, total_ms=None, tolerance_ms=round(DEFAULT_TOLERANCE * 1000)):
     """(title, start, end) chapters from parsed rows, and a list of warnings."""
     warnings, chapters = [], []
-    rows = [(title or "Chapter {}".format(i + 1), ms) for i, (title, ms) in enumerate(rows)]
     if kind == "lengths":
         at = 0
         for title, ms in rows:
@@ -267,7 +346,8 @@ def audio_ms(path: str) -> int:
 
 def read_m4b(path: str):
     """A file's chapters as (title, start_ms, end_ms), read with ffprobe. Times are
-    converted from each chapter's own time base, which differs between FFmpeg builds."""
+    converted from each chapter's own time base: FFmpeg 8.1 stores 1/1000, FFmpeg 9 a
+    time base taken from the file's streams (1/44100 for 44.1 kHz audio)."""
     data = json.loads(_run_ffprobe(["-print_format", "json", "-show_chapters", path]) or "{}")
     chapters = []
     for i, c in enumerate(data.get("chapters", [])):
@@ -325,12 +405,16 @@ examples:
 input lines:
   Each line holds a title and a time, in any order: 0:00:00 Prologue, Prologue 12:34,
   1. Chapter One (1:02:03.250), Chapter Two 1h 2m 3s, or a table row copied with tabs.
-  A leading row number is dropped. Lines with no time are skipped and reported.
+  Lines with no time are skipped and reported. A number in front of a line is a row
+  number, and dropped, when it ends in . or ), is followed by a dash, or comes straight
+  before a time. In a table row the last cell that is a time is the chapter's; other
+  time cells (a start column beside a length column) are left out of the title, so a
+  title that is nothing but a time is lost there.
 
-  The times are read as start times when they begin at 0 and rise, and as lengths
-  otherwise; --starts or --lengths overrides that. Start times without --total or
-  --audio leave the last chapter's end unknown: it is set {placeholder} s after its start,
-  with a warning.
+  The times are read as start times when the first is 0 (no chapter lasts no time at
+  all), and as lengths otherwise; --starts or --lengths overrides that. Start times
+  without --total or --audio leave the last chapter's end unknown: it is set {placeholder} s
+  after its start, with a warning.
 
 exit status:
   0 done, perhaps with warnings; 1 errors found, in which case no chapter file is written
@@ -372,6 +456,8 @@ def main(argv=None) -> int:
         sys.stderr.reconfigure(errors="backslashreplace")
     parser = _parser()
     args = parser.parse_args(argv)
+    if not math.isfinite(args.tolerance) or args.tolerance < 0:
+        parser.error("--tolerance must be a number of seconds, 0 or more")
     try:
         if args.from_m4b:
             if args.input != "-" or args.starts or args.total or args.audio:
@@ -402,10 +488,14 @@ def main(argv=None) -> int:
         if not rows:
             raise ChapterError("no chapter times found in the input")
 
-        kind = "starts" if args.starts else "lengths" if args.lengths else detect_kind([ms for _, ms in rows])
-        if not (args.starts or args.lengths):
+        values = [ms for _, ms in rows]
+        guessed = not (args.starts or args.lengths)
+        kind = "starts" if args.starts else "lengths" if args.lengths else detect_kind(values)
+        if guessed:
             _say("note", "read the times as start times; use --lengths if they are lengths" if kind == "starts"
                  else "read the times as chapter lengths; use --starts if they are start times")
+        for w in kind_warnings(values, kind, guessed):
+            _say("warning", w)
         chapters, warnings = build_chapters(rows, kind, total_ms, round(args.tolerance * 1000))
         for w in warnings:
             _say("warning", w)

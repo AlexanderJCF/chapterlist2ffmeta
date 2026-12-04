@@ -61,24 +61,37 @@ def test_parse_time_rejects(text):
     ("12) Prologue 5:00", "Prologue", 300_000),
     ("3 - Prologue 5:00", "Prologue", 300_000),
     ("1 00:05:00 Title", "Title", 300_000),
-    ("12 Rules for Life 3:00", "12 Rules for Life", 180_000),
-    ("00:05:00 Meeting at 10:30", "Meeting at 10:30", 300_000),
-    ("3:10 to Yuma\t00:41:07", "3:10 to Yuma", 2_467_000),
-    ("1984\t12:00", "1984", 720_000),
-    ("6\tChapter 1: A Long-Expected Party\t01:11:36", "Chapter 1: A Long-Expected Party", 4_296_000),
+    ("24 7 Living 5:00", "24 7 Living", 300_000),
+    ("40 Winks for Owls 3:00", "40 Winks for Owls", 180_000),
+    ("00:05:00 Lunch at 12:30", "Lunch at 12:30", 300_000),
+    ("4:50 from Harbour Lane\t00:41:07", "4:50 from Harbour Lane", 2_467_000),
+    ("2049\t12:00", "2049", 720_000),
+    ("2049 12:00", "2049", 720_000),
+    ("6\tChapter 1: The Lantern Keeper\t01:11:36", "Chapter 1: The Lantern Keeper", 4_296_000),
     ("1.\tPrologue\t5:00", "Prologue", 300_000),
+    ("Prologue.  5:00", "Prologue", 300_000),
+    ("Prologue 5:00.", "Prologue", 300_000),
+    ("And then...  5:00", "And then...", 300_000),
+    ("Prologue ( 5:00 )", "Prologue", 300_000),
+    ("Prologue 1 hr 5 min", "Prologue", 3_900_000),
+    ("Kettle\t0:00:00\t0:05:00", "Kettle", 300_000),
     ("Été à Montréal – 終章  0:01:00", "Été à Montréal – 終章", 60_000),
-    ("AC\\DC = live; #1  4:00", "AC\\DC = live; #1", 240_000),
+    ("Mud\\Brick = home; #1  4:00", "Mud\\Brick = home; #1", 240_000),
 ])
 def test_parse_line(line, title, ms):
     assert c.parse_list(line) == ([(title, ms)], [])
 
 
 def test_time_at_both_ends_follows_the_rest_of_the_list():
-    ends = c.parse_list("Intro 1:00\n3:10 to Yuma 41:07\nEnd 2:00")[0]
-    assert ends[1] == ("3:10 to Yuma", 2_467_000)
-    starts = c.parse_list("0:00 Intro\n3:10 to Yuma 41:07\n5:00 End")[0]
-    assert starts[1] == ("to Yuma 41:07", 190_000)
+    ends = c.parse_list("Intro 1:00\n4:50 from Harbour Lane 41:07\nEnd 2:00")[0]
+    assert ends[1] == ("4:50 from Harbour Lane", 2_467_000)
+    starts = c.parse_list("0:00 Intro\n4:50 from Harbour Lane 41:07\n50:00 End")[0]
+    assert starts[1] == ("from Harbour Lane 41:07", 290_000)
+
+
+def test_a_title_that_is_only_a_time_is_lost_in_a_table_row():
+    # documented: the last time cell is the chapter's, other time cells are dropped
+    assert c.parse_list("5:00\t0:00:30")[0] == [("Chapter 1", 30_000)]
 
 
 def test_lines_without_times_are_skipped_and_reported():
@@ -98,14 +111,37 @@ def test_empty_title_gets_a_number():
 @pytest.mark.parametrize("values, kind", [
     ([0, 300_000, 600_000], "starts"),
     ([0], "starts"),
+    ([0, 300_000, 200_000], "starts"),            # a first length of 0 is impossible: out of order instead
     ([300_000, 600_000, 900_000], "lengths"),     # rises, but not from 0
-    ([0, 300_000, 200_000], "lengths"),           # starts at 0 but falls
-    ([0, 300_000, 300_000], "lengths"),           # repeats
     ([300_000, 200_000], "lengths"),
     ([], "lengths"),
 ])
 def test_detect_kind(values, kind):
     assert c.detect_kind(values) == kind
+
+
+def test_rising_lengths_get_a_warning_unless_forced():
+    assert "use --starts" in c.kind_warnings([60_000, 120_000, 180_000], "lengths")[0]
+    assert c.kind_warnings([60_000, 120_000, 180_000], "lengths", guessed=False) == []
+    assert c.kind_warnings([60_000, 120_000], "lengths") == []
+    assert c.kind_warnings([60_000, 30_000, 180_000], "lengths") == []
+
+
+def test_starts_after_zero_warn_that_the_opening_has_no_chapter():
+    w = c.kind_warnings([15_000, 60_000], "starts", guessed=False)
+    assert len(w) == 1 and "0:00:15" in w[0]
+    assert c.kind_warnings([0, 60_000], "starts") == []
+
+
+def test_cli_out_of_order_starts_from_zero_are_an_error():
+    p = run("--total", "10:00", stdin=b"0:00 A\n5:00 B\n3:00 C\n")
+    assert p.returncode == 1 and b"out of order" in p.stderr
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf"])
+def test_cli_rejects_a_bad_tolerance(value):
+    p = run("--tolerance", value, stdin=b"A 1:00\n")
+    assert p.returncode == 2 and b"--tolerance" in p.stderr
 
 
 def test_lengths_add_up():
@@ -172,7 +208,7 @@ def test_validate_finds(chapters, words):
     ("a=b", "a\\=b"),
     ("a;b", "a\\;b"),
     ("#1", "\\#1"),
-    ("AC\\DC", "AC\\\\DC"),
+    ("Mud\\Brick", "Mud\\\\Brick"),
     ("two\nlines", "two\\\nlines"),
     ("Été – 終", "Été – 終"),
 ])
@@ -187,7 +223,7 @@ def test_ffmetadata_layout():
 
 
 def test_to_list_reads_back():
-    chapters = [("Prologue", 0, 61_500), ("3:10 to Yuma", 61_500, 3_723_000), ("1984", 3_723_000, 3_800_000)]
+    chapters = [("Prologue", 0, 61_500), ("4:50 from Harbour Lane", 61_500, 3_723_000), ("2049", 3_723_000, 3_800_000)]
     starts = c.to_list(chapters)
     assert starts.splitlines()[0] == "0:00:00.000  Prologue"
     rows, _ = c.parse_list(starts)
@@ -276,12 +312,14 @@ def probe_chapters(path):
                          capture_output=True, check=True).stdout.decode("utf-8")
     result = []
     for ch in json.loads(out)["chapters"]:
+        # FFmpeg 8.1 reports 1/1000; FFmpeg 9 a stream time base such as 1/44100, with times
+        # snapped to samples (1.234 s as 54419/44100), so compare to the millisecond.
         tb = Fraction(ch["time_base"])
-        result.append((ch["tags"]["title"], ch["start"] * tb * 1000, ch["end"] * tb * 1000))
+        result.append((ch["tags"]["title"], round(ch["start"] * tb * 1000), round(ch["end"] * tb * 1000)))
     return result
 
 
-TITLES = ["Prologue: a=b; c#d \\ e", "Été à Montréal – 終章", "1984"]
+TITLES = ["Prologue: a=b; c#d \\ e", "Été à Montréal – 終章", "2049"]
 
 
 @needs_ffmpeg
