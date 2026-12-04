@@ -44,7 +44,7 @@ def test_parse_time(text, ms):
     assert c.parse_time(text) == ms
 
 
-@pytest.mark.parametrize("text", ["1:60", "1:75:00", "abc", "", "1:2", "Chapter 3"])
+@pytest.mark.parametrize("text", ["1:60", "1:75:00", "abc", "", "1:2", "Chapter 3", "30s 2m", "1h 1h", "1 45m", "5 months"])
 def test_parse_time_rejects(text):
     assert c.parse_time(text) is None
 
@@ -63,11 +63,11 @@ def test_parse_time_rejects(text):
     ("1 00:05:00 Title", "Title", 300_000),
     ("24 7 Living 5:00", "24 7 Living", 300_000),
     ("40 Winks for Owls 3:00", "40 Winks for Owls", 180_000),
-    ("00:05:00 Lunch at 12:30", "Lunch at 12:30", 300_000),
-    ("4:50 from Harbour Lane\t00:41:07", "4:50 from Harbour Lane", 2_467_000),
+    ("00:12:40 Lunch at 12:30", "Lunch at 12:30", 760_000),
+    ("4:50 from Harbour Lane\t00:27:44", "4:50 from Harbour Lane", 1_664_000),
     ("2049\t12:00", "2049", 720_000),
     ("2049 12:00", "2049", 720_000),
-    ("6\tChapter 1: The Lantern Keeper\t01:11:36", "Chapter 1: The Lantern Keeper", 4_296_000),
+    ("14\tChapter 9: The Lantern Keeper\t00:52:18", "Chapter 9: The Lantern Keeper", 3_138_000),
     ("1.\tPrologue\t5:00", "Prologue", 300_000),
     ("Prologue.  5:00", "Prologue", 300_000),
     ("Prologue 5:00.", "Prologue", 300_000),
@@ -77,6 +77,25 @@ def test_parse_time_rejects(text):
     ("Kettle\t0:00:00\t0:05:00", "Kettle", 300_000),
     ("Été à Montréal – 終章  0:01:00", "Été à Montréal – 終章", 60_000),
     ("Mud\\Brick = home; #1  4:00", "Mud\\Brick = home; #1", 240_000),
+    # a number in the title never joins a unit time: each number needs its own unit
+    ("Chapter 1 45m", "Chapter 1", 2_700_000),
+    ("Ch 1 1h 2m", "Ch 1", 3_720_000),
+    ("Part 3 45m", "Part 3", 2_700_000),
+    ("Book 7 30s", "Book 7", 30_000),
+    ("Chapter 2 1 hr 5 min", "Chapter 2", 3_900_000),
+    ("Chapter 5 1.5h", "Chapter 5", 5_400_000),
+    ("Book 1 h 30m", "Book", 5_400_000),
+    ("The 1990s 4m", "The 1990s", 240_000),       # s then m: a larger unit starts a new time           # "1 h" is a number with its unit
+    # a clock time touching the title through a dash or a bracket
+    ("Prologue-5:00", "Prologue", 300_000),
+    ("Prologue(5:00)", "Prologue", 300_000),
+    ("Prologue\u20135:00", "Prologue", 300_000),
+    ("Prologue\u20145:00", "Prologue", 300_000),
+    ("5:00-Prologue", "Prologue", 300_000),
+    ("(5:00) Prologue", "Prologue", 300_000),
+    # a stray ".." beside the time goes; an ellipsis stays
+    ("Prologue 05:00 ..", "Prologue", 300_000),
+    ("Prologue ... 05:00", "Prologue ...", 300_000),
 ])
 def test_parse_line(line, title, ms):
     assert c.parse_list(line) == ([(title, ms)], [])

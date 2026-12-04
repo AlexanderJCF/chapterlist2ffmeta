@@ -30,7 +30,18 @@ UNIT_SECONDS = {
 }
 WRAPPING = "()[],;."         # characters a time may be wrapped in or followed by: "(12:34)", "5:00."
 DASHES = ("-", "\u2013", "\u2014")
+SEPARATORS = " -\u2013\u2014|\u00b7:,;"   # trimmed from both ends of a title
 _CELLS = re.compile(r"\t| {2,}")   # table cells: tabs, or runs of two or more spaces
+# Something shaped like a clock time: digits with colons, points or commas between them,
+# not part of a word. clock_ms decides whether it really is one. A dash or a bracket
+# may touch it: "Prologue-5:00", "Prologue(5:00)", "5:00-Prologue".
+_CLOCK_LIKE = re.compile(r"(?<!\w)\d[\d:.,]*\d(?!\w)")
+_UNIT_NAMES = "hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s"
+# One number with its own unit: "45m", "1 hr", "3.5s".
+_PIECE = re.compile(r"(\d+(?:\.\d+)?) ?(" + _UNIT_NAMES + ")", re.I)
+# A unit time: one or more of those in a row, not glued to a word or a decimal point.
+# Every number needs its own unit, so in "Chapter 1 45m" the 1 stays in the title.
+_UNIT_TIME = re.compile(r"(?<![\w.])(?:\d+(?:\.\d+)? ?(?:" + _UNIT_NAMES + r") ?)+(?<! )(?!\w)", re.I)
 
 
 class ChapterError(Exception):
@@ -55,38 +66,47 @@ def clock_ms(text):
     return (hours * 3600 + int(minutes) * 60) * 1000 + int(Decimal(last.replace(",", ".")) * 1000)
 
 
-def units_ms(text):
-    """'1h 2m 3s', '2m3s', '45s', '1 hr 5 min' or '3.5s' in milliseconds; None for anything else.
-    Units must come largest first, each at most once."""
-    s = text.lower().replace(" ", "")
-    if not s[:1].isdigit():
-        return None
-    total, previous, i = Decimal(0), None, 0
-    while i < len(s):
-        j = i
-        while j < len(s) and (s[j].isdigit() or s[j] == "."):
-            j += 1
-        k = j
-        while k < len(s) and s[k].isalpha():
-            k += 1
-        size = UNIT_SECONDS.get(s[j:k])
-        if i == j or size is None or (previous is not None and size >= previous):
-            return None
-        try:
-            total += Decimal(s[i:j]) * size
-        except InvalidOperation:
-            return None
-        previous, i = size, k
-    return int(total * 1000)
+def _unit_times(text):
+    """(start, end, ms) for each unit time. Pieces join while their units get smaller
+    ("1h 2m 3s"); a unit as large as the one before starts a new time, so in
+    "The 1990s 4m" the 1990s and the 4m are separate."""
+    found = []
+    for run in _UNIT_TIME.finditer(text):
+        for piece in _PIECE.finditer(run.group()):
+            size = UNIT_SECONDS[piece.group(2).lower()]
+            start, end = run.start() + piece.start(), run.start() + piece.end()
+            ms = Decimal(piece.group(1)) * size * 1000
+            if found and found[-1][4] is run and found[-1][3] > size:
+                found[-1][1:4] = [end, found[-1][2] + ms, size]
+            else:
+                found.append([start, end, ms, size, run])
+    return [(start, end, int(ms)) for start, end, ms, _, _ in found]
+
+
+def _clock_times(text):
+    return [(m.start(), m.end(), ms) for m in _CLOCK_LIKE.finditer(text) if (ms := clock_ms(m.group())) is not None]
+
+
+def _find_times(text):
+    """(start, end, ms) for each time in the text. Clock times win; unit times
+    count only when there is no clock time."""
+    found = _clock_times(text)
+    if not found:
+        found = _unit_times(text)
+    return found
+
+
+def _whole_time(text):
+    """The text read as exactly one time, in milliseconds, or None."""
+    found = _find_times(text)
+    return found[0][2] if len(found) == 1 and found[0][:2] == (0, len(text)) else None
 
 
 def parse_time(text, plain_seconds=True):
     """A whole string read as one duration, in milliseconds; None if it isn't one.
     Accepts h:mm:ss[.mmm], mm:ss, 1h 2m 3s and, with plain_seconds, a number of seconds."""
     text = text.strip()
-    ms = clock_ms(text)
-    if ms is None:
-        ms = units_ms(text)
+    ms = _whole_time(text)
     if ms is None and plain_seconds:
         try:
             seconds = Decimal(text)
@@ -94,26 +114,6 @@ def parse_time(text, plain_seconds=True):
             return None
         ms = int(seconds * 1000) if seconds.is_finite() and seconds >= 0 else None
     return ms
-
-
-def _find_times(tokens):
-    """(first token, last token, ms) for each time among whitespace-separated tokens.
-    Clock times win; unit times, which can span tokens ("1 hr 5 min"), count only
-    when a line has no clock time."""
-    bare = [t.strip(WRAPPING) for t in tokens]
-    clocks = [(i, i, ms) for i, t in enumerate(bare) if (ms := clock_ms(t)) is not None]
-    if clocks:
-        return clocks
-    found, i = [], 0
-    while i < len(bare):
-        for j in range(min(len(bare), i + 6) - 1, i - 1, -1):     # the longest run first
-            ms = units_ms(" ".join(bare[i:j + 1]))
-            if ms is not None:
-                found.append((i, j, ms))
-                i = j
-                break
-        i += 1
-    return found
 
 
 def _row_number(tokens):
@@ -129,14 +129,15 @@ def _row_number(tokens):
         return 1
     if tokens[1] in DASHES:
         return 2
-    return 1 if clock_ms(tokens[1].strip(WRAPPING)) is not None else 0
+    clocks = _clock_times(tokens[1])
+    return 1 if clocks and not tokens[1][:clocks[0][0]].strip("([") else 0
 
 
 def _tidy(title):
     title = " ".join(re.sub(r"[(\[]\s*[)\]]", " ", title).split())   # brackets the time sat in
-    title = title.strip(" -\u2013\u2014|\u00b7:,;")
-    if title.endswith(".") and not title.endswith(".."):               # keep an ellipsis
-        title = title[:-1].rstrip()
+    title = title.strip(SEPARATORS)
+    if not title.endswith("..."):            # a full stop or a stray ".." beside the time; keep an ellipsis
+        title = title.rstrip(".").rstrip(SEPARATORS)
     return title
 
 
@@ -146,7 +147,7 @@ def _readings(line):
     that starts the line) and "tail" (one that ends it). None when there's no time."""
     cells = [c.strip() for c in _CELLS.split(line) if c.strip()]
     if len(cells) > 1:
-        times = [(i, parse_time(c.strip(WRAPPING), plain_seconds=False)) for i, c in enumerate(cells)]
+        times = [(i, _whole_time(c.strip(WRAPPING + " "))) for i, c in enumerate(cells)]
         times = [(i, ms) for i, ms in times if ms is not None]
         if times:
             # The last time cell is the chapter's; other time cells (a start column beside a
@@ -163,19 +164,20 @@ def _readings(line):
                     if drop < len(tokens):
                         words[0] = " ".join(tokens[drop:])
             return {"row": (_tidy(" ".join(words)), ms)}
-    tokens = line.split()
-    tokens = tokens[_row_number(tokens):]
-    times = _find_times(tokens)
+    drop = _row_number(line.split())
+    parts = line.split(None, drop)
+    body = parts[drop] if len(parts) > drop else ""
+    times = _find_times(body)
     if not times:
         return None
 
-    def reading(first, last, ms):
-        return _tidy(" ".join(tokens[:first] + tokens[last + 1:])), ms
+    def reading(start, end, ms):
+        return _tidy(body[:start] + " " + body[end:]), ms
 
     out = {"last": reading(*times[-1])}
-    if times[0][0] == 0:
+    if not body[:times[0][0]].strip(" ([{"):
         out["lead"] = reading(*times[0])
-    if times[-1][1] == len(tokens) - 1:
+    if not body[times[-1][1]:].strip(" )]}.,;"):
         out["tail"] = reading(*times[-1])
     return out
 
@@ -187,7 +189,7 @@ def parse_list(text):
     A table row (cells split by tabs or two or more spaces) takes its last cell that
     is a time. On other lines, when there is a time at both ends, the list decides:
     if more lines start with a time than end with one, the first time is the chapter's
-    ("00:05:00 Lunch at 12:30"), otherwise the last ("4:50 from Harbour Lane 12:00").
+    ("00:12:40 Lunch at 12:30"), otherwise the last ("4:50 from Harbour Lane 12:00").
     Untitled chapters are numbered."""
     if text.startswith("\ufeff"):
         text = text[1:]
