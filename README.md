@@ -10,8 +10,8 @@ Chapter lists found on audiobook databases and publisher pages give each chapter
 - Works out whether the times are start times or lengths: start times begin at 0 and rise, lengths don't. `--starts` or `--lengths` overrides the guess, and the tool always says which reading it used.
 - Ends the last chapter at the audio's length, from `--total 5:42:10` or from the file itself with `--audio book.m4b` (needs ffprobe). It warns when the lengths add up to more than 10 seconds away from the audio's length (`--tolerance` changes that), which usually means the list is for a different edition.
 - Writes `;FFMETADATA1` with one block per chapter, `TIMEBASE=1/1000`, `START` and `END` in milliseconds, and titles with `=`, `;`, `#`, `\` and line breaks escaped. The file is UTF-8 without a byte order mark.
-- Refuses to write a list with chapters out of order, two chapters starting at the same time, overlapping chapters, or chapters of zero length, and says which ones. Warnings go to standard error; errors exit with status 1.
-- With `--from-m4b book.m4b`, runs `ffprobe -v error -print_format json -show_chapters` and prints one `start  title` line per chapter (`length  title` with `--lengths`). The tool reads that output back in, so you can list a book's chapters, edit the list, and write it again.
+- Refuses to write a list with chapters out of order, two chapters starting at the same time, overlapping chapters, or chapters of zero length, and says which ones. Warnings go to standard error; errors exit with status 1 and no chapter file is written.
+- With `--from-m4b book.m4b`, runs `ffprobe -v error -print_format json -show_chapters` and prints one `start  title` line per chapter (`length  title` with `--lengths`). The tool reads that output back in, so you can list a book's chapters, edit the list, and write it again. It checks the book's chapters the same way, printing the list first and then any problems, with status 1.
 
 It uses the Python standard library only. The list modes don't need FFmpeg; `--audio` and `--from-m4b` need ffprobe on your PATH.
 
@@ -30,6 +30,8 @@ pip install .
 ```
 
 ## Examples
+
+The examples use a three-minute book, `book.m4b`, and the installed command; with the script, write `python chapterlist2ffmeta.py` in its place. Messages go to standard error, the chapter file to `-o` or standard output.
 
 ### From a pasted list of chapter lengths
 
@@ -127,13 +129,15 @@ ffmpeg -i book.m4b -i chapters.txt -map 0:a -map 0:v? -map_metadata 0 -map_chapt
 ```
 
 - `-map 0:a -map 0:v?` takes the audio and the cover, if there is one, from the book.
-- `-map_metadata 0` keeps the book's tags; `-map_metadata 1` would replace them with the chapter file's, which has none.
+- `-map_metadata 0` keeps the book's tags. With `-map_metadata 1` the copy would take its tags from the chapter file, which has none, and lose the book's title and author.
 - `-map_chapters 1` takes the chapters from the second input, `chapters.txt`.
 - `-c copy` copies the audio and cover as they are.
 
 Check the result with `chapterlist2ffmeta --from-m4b book-chaptered.m4b`.
 
 ## Notes
+
+Three things that trip people up when they write chapter files by hand.
 
 ### Time bases
 
@@ -145,9 +149,9 @@ Each `[CHAPTER]` block has a `TIMEBASE` line that says what unit `START` and `EN
 
 Use `-o chapters.txt` rather than `> chapters.txt`. Windows PowerShell 5.1 re-encodes redirected output, adding a byte order mark or writing UTF-16 depending on its settings, and FFmpeg refuses the file with `Invalid data found when processing input`. Likewise, give the list as a file name rather than piping it in with `Get-Content`: what a pipe sends to the tool depends on PowerShell's `$OutputEncoding`, and with an ASCII setting accented letters arrive as question marks.
 
-### MP4 chapters
+### Chapters in an M4B
 
-An M4B stores only where each chapter starts; each one ends where the next begins and the last at the end of the audio. Overlaps can't survive in an M4B, but a list with chapters out of order breaks the chapter track, which is why the tool refuses to write one.
+In an M4B each chapter ends where the next one begins, so overlapping chapters can't be read back from one; the last chapter keeps the end it was given, even past the end of the audio. A list with chapters out of order breaks the QuickTime chapter track, which is why the tool refuses to write one.
 
 ## Tests
 

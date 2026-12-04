@@ -197,6 +197,17 @@ def test_to_list_reads_back():
     assert c.build_chapters(rows, "lengths")[0] == chapters
 
 
+def test_numbered_titles_survive_a_round_trip():
+    # A number after the time is part of the title; only one leading the line is a row number.
+    chapters = [("1. Prologue", 0, 60_000), ("01 - Intro", 60_000, 120_000), ("2) Two", 120_000, 180_000),
+                ("3 Body", 180_000, 240_000)]
+    for lengths in (False, True):
+        rows, _ = c.parse_list(c.to_list(chapters, lengths))
+        assert [t for t, _ in rows] == [t for t, _, _ in chapters]
+    assert c.parse_list("0:00:00\t1. Prologue\n1.\tPrologue\t5:00\n1. Prologue\t5:00")[0] == [
+        ("1. Prologue", 0), ("Prologue", 300_000), ("Prologue", 300_000)]
+
+
 # ── command line ───────────────────────────────────────────────────────────────
 
 def test_help_has_examples():
@@ -318,8 +329,8 @@ def test_audio_length_from_ffprobe(tmp_path):
 
 @needs_ffmpeg
 def test_from_m4b_reports_overlaps(tmp_path):
-    # MP4 stores only start times (each chapter ends where the next starts), so an overlap
-    # can't be read back from an M4B; Matroska keeps both ends, in a 1/1000000000 time base.
+    # In an M4B each chapter ends where the next starts, so an overlap can't be read back
+    # from one; Matroska keeps both ends, in a 1/1000000000 time base.
     book, chapters, out = tmp_path / "in.m4b", tmp_path / "chapters.txt", tmp_path / "out.mka"
     make_book(book)
     chapters.write_text(c.to_ffmetadata([("A", 0, 20_000), ("B", 10_000, 30_000)]), encoding="utf-8", newline="\n")

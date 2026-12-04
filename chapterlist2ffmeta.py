@@ -94,10 +94,13 @@ def _options(line: str):
         if timed:
             ms = parse_time(cells[timed[-1]].strip("()[] "), plain_seconds=False)
             rest = [c for i, c in enumerate(cells) if i not in timed]
-            if len(rest) > 1 and re.fullmatch(r"\d{1,3}[.)]?", rest[0]):
-                rest = rest[1:]                          # a row-number column
-            title = _ROW.sub("", " ".join(rest), count=1) if len(rest) == 1 else " ".join(rest)
-            return {"fixed": (_tidy(title) or _tidy(" ".join(rest)), ms)}
+            title = " ".join(rest)
+            if timed[0] != 0:                            # a number can lead the line only if the time doesn't
+                if len(rest) > 1 and re.fullmatch(r"\d{1,3}[.)]?", rest[0]):
+                    title = " ".join(rest[1:])           # a row-number column
+                elif len(rest) == 1:
+                    title = _ROW.sub("", title, count=1) or title
+            return {"fixed": (_tidy(title), ms)}
     body = _ROW.sub("", line, count=1)
     found = _times(body)
     if not found:
@@ -329,7 +332,9 @@ input lines:
   --audio leave the last chapter's end unknown: it is set {placeholder} s after its start,
   with a warning.
 
-exit status: 0 done (warnings may be printed), 1 errors found (nothing written), 2 bad options.
+exit status:
+  0 done, perhaps with warnings; 1 errors found, in which case no chapter file is written
+  (--from-m4b still prints the list, then the problems); 2 bad options.
 """.format(placeholder=PLACEHOLDER_MS // 1000)
 
 
